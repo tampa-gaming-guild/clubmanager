@@ -25,6 +25,31 @@ use App\StripeHelper;
 use App\Auth;
 use App\BillingHelper;
 use App\MailHelper;
+use App\RateLimiter;
+
+/**
+ * Validate first/last name fields to block spam/URL injection while permitting
+ * legitimate human names: letters and combining marks in any script, spaces, hyphens,
+ * apostrophes, periods, commas, and quoted or parenthesised nicknames. Failures use code
+ * 423 so safe_err() shows the message to the user outside development too.
+ */
+function validate_member_name(string $name, string $label): void {
+    $len = function_exists('mb_strlen') ? mb_strlen($name, 'UTF-8') : strlen($name);
+    if ($len === 0 || $len > 50) {
+        throw new Exception("{$label} must be between 1 and 50 characters.", 423);
+    }
+    // A period run straight into two letters reads as a domain ("x.ru"), unless what
+    // follows is capitalised like a name ("St.John", "Mary.Ann").
+    if (preg_match('/https?:\/\/|www\./i', $name) || preg_match('/\.(?!\p{Lu}\p{Ll})\p{L}[\p{L}\p{M}]/u', $name)) {
+        throw new Exception("Please enter a valid {$label} without links or web addresses.", 423);
+    }
+    if (!preg_match("/^['\x{2018}\x{2019}\"\x{201C}(]*\p{L}[\p{L}\p{M}\s'\x{2018}\x{2019}\"\x{201C}\x{201D}().,-]*$/u", $name)) {
+        throw new Exception("Please enter a valid {$label} using letters only.", 423);
+    }
+    if (count(preg_split('/\s+/u', $name, -1, PREG_SPLIT_NO_EMPTY)) > 6) {
+        throw new Exception("Please enter a valid {$label}.", 423);
+    }
+}
 
 /**
  * Send the emailed verification link that gates a free (uncharged) Join signup -- Trial and
@@ -52,8 +77,13 @@ function send_join_verification_email($appDb, int $contactId, int $planId, strin
     ]);
 
     $verifyLink = rtrim($_ENV['BASE_URL'] ?? 'http://localhost/member', '/') . '/verify-trial.php?token=' . $rawToken;
+    // Do not echo unverified user-supplied names into outbound verification emails,
+    // preventing form-spam content injection even if validation is bypassed.
+    $safeGreetingName = in_array($templateKey, ['trial_verification', 'session_verification'], true)
+        ? 'there'
+        : $displayName;
     MailHelper::sendTemplate($email, $templateKey, [
-        'display_name' => $displayName,
+        'display_name' => $safeGreetingName,
         'tier_name' => $tierName,
         'verify_link' => $verifyLink,
         'expires_in' => '24 hours'
@@ -245,8 +275,21 @@ if (isset($_GET['status']) && $_GET['status'] === 'registered') {
 
 // 5. Handle Form Submission (Join or Renew)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_GET['status']) && !$isAjax) {
+    $clientIp = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
+    $honeypot = trim((string)($_POST['website'] ?? ''));
+    $formLoadedAt = (int)($_SESSION['join_form_loaded_at'] ?? 0);
+    // Logged-in staff signing people up are exempt from the per-IP limits. The public
+    // limits leave room for several newcomers sharing the venue's Wi-Fi.
+    $isStaff = Auth::check() && !empty($_SESSION['user']['permissions']);
+
     if (!verify_csrf_token($_POST['csrf_token'] ?? '')) {
         $errorMsg = "Invalid security token. Please reload the page.";
+    } elseif ($honeypot !== '') {
+        $errorMsg = "Unable to process registration. Please try again.";
+    } elseif ($formLoadedAt === 0 || (time() - $formLoadedAt) < 2) {
+        $errorMsg = "Please wait a moment and submit the form again.";
+    } elseif (!$isStaff && !RateLimiter::attempt('join_post:' . $clientIp, 20, 900)) {
+        $errorMsg = "Too many registration attempts. Please try again in 15 minutes.";
     } else {
         $email = trim(strtolower($_POST['email'] ?? ''));
         $tierId = (int)($_POST['tier_id'] ?? 0);
@@ -313,19 +356,28 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_GET['status']) && !$isAjax
                     throw new Exception("This email address has already used its one-time Trial membership and is not eligible for another.");
                 }
 
-                if ($existing['exists']) {
-                    // Reuse the existing (history-less) contact rather than creating a duplicate.
-                    $contactId = $existing['contact_id'];
-                    $displayName = $existing['display_name'] ?? 'Member';
-                } else {
+                if (!$existing['exists']) {
                     $firstName = trim($_POST['first_name'] ?? '');
                     $lastName = trim($_POST['last_name'] ?? '');
                     $phone = normalize_phone(trim($_POST['phone'] ?? ''));
 
                     if (empty($firstName) || empty($lastName)) {
-                        throw new Exception("First and last name are required.");
+                        throw new Exception("First and last name are required.", 423);
                     }
+                    validate_member_name($firstName, 'First name');
+                    validate_member_name($lastName, 'Last name');
+                }
 
+                // Counted only once the submission is otherwise valid, so typos don't use it up.
+                if (!$isStaff && !RateLimiter::attempt('join_trial:' . $clientIp, 10, 3600)) {
+                    throw new Exception("Too many trial registrations from this connection. Please try again later.", 423);
+                }
+
+                if ($existing['exists']) {
+                    // Reuse the existing (history-less) contact rather than creating a duplicate.
+                    $contactId = $existing['contact_id'];
+                    $displayName = $existing['display_name'] ?? 'Member';
+                } else {
                     $appDb->beginTransaction();
 
                     try {
@@ -365,6 +417,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_GET['status']) && !$isAjax
                 // address -- an emailed verification link stands in for that instead, and
                 // activation is deferred until the member clicks it (see verify-trial.php).
                 send_join_verification_email($appDb, $contactId, $tierId, $email, $displayName, $tierName, 'trial_verification');
+                unset($_SESSION['join_form_loaded_at']);
                 header("Location: join.php?status=registered&plan=" . urlencode($tierName) . "&email=" . urlencode($email));
                 exit;
                 }
@@ -431,6 +484,10 @@ if ($isRenewMode) {
 // nothing to check into yet, so send them to log in instead.
 $postJoinCtaUrl = Event::isCheckinWindowOpen() ? 'checkin.php' : 'index.php?action=login';
 $postJoinCtaLabel = $postJoinCtaUrl === 'checkin.php' ? 'Check In Now' : 'Go to Login';
+
+if ($_SERVER['REQUEST_METHOD'] === 'GET' || empty($_SESSION['join_form_loaded_at'])) {
+    $_SESSION['join_form_loaded_at'] = time();
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -508,6 +565,10 @@ $postJoinCtaLabel = $postJoinCtaUrl === 'checkin.php' ? 'Check In Now' : 'Go to 
                 <?php else: ?>
                     <form action="join.php" method="POST" class="auth-form" id="join_form">
                         <input type="hidden" name="csrf_token" value="<?php echo e(get_csrf_token()); ?>">
+                        <div style="position:absolute;left:-9999px;width:1px;height:1px;overflow:hidden;" aria-hidden="true">
+                            <label for="website">Website</label>
+                            <input type="text" id="website" name="website" value="" tabindex="-1" autocomplete="off">
+                        </div>
                         <input type="hidden" name="existing_contact_id" id="existing_contact_id" value="<?php echo $isRegisteredContact ? (int)$prefillExisting['contact_id'] : ''; ?>">
                         <input type="hidden" id="has_stored_card" value="<?php echo ($isRenewMode && !empty($prefillExisting['has_stored_card'])) ? '1' : ''; ?>">
                         <input type="hidden" id="has_membership_history" value="<?php echo $isRenewMode ? '1' : ''; ?>">
