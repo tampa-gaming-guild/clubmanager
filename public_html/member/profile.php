@@ -1780,7 +1780,7 @@ $displayNameToPublic = !empty(trim($settings['custom_display_name'] ?? '')) ? tr
                                                          $badgeLabel = 'Email Verified';
                                                      } elseif (strpos($trxnId, 'credit_redeem_') === 0) {
                                                          $badgeClass = 'badge-volunteer';
-                                                         $badgeLabel = 'Membership Credits Redeemed';
+                                                         $badgeLabel = 'Credit Applied';
                                                      } elseif (strpos($trxnId, 'offline_volunteer_credit_') === 0) {
                                                          $badgeClass = 'badge-volunteer';
                                                          $badgeLabel = 'Volunteer';
@@ -1796,6 +1796,12 @@ $displayNameToPublic = !empty(trim($settings['custom_display_name'] ?? '')) ? tr
                                                      } elseif (($tx['action_type'] ?? '') === 'auto_renew') {
                                                          $badgeClass = 'badge-active';
                                                          $badgeLabel = 'Paid (Auto-Renew)';
+                                                     } elseif (strpos($trxnId, 'session_') === 0) {
+                                                         $badgeClass = 'badge-free';
+                                                         $badgeLabel = 'No Charge (Per-Visit)';
+                                                     } elseif ((float)$tx['amount'] === 0.0) {
+                                                         $badgeClass = 'badge-free';
+                                                         $badgeLabel = 'No Charge';
                                                      } else {
                                                          $badgeClass = 'badge-active';
                                                          $badgeLabel = 'Paid (Credit Card)';

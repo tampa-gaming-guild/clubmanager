@@ -184,7 +184,10 @@ try {
                                                         $badgeLabel = 'Declined';
                                                     } elseif (strpos($trxnId, 'credit_redeem_') === 0) {
                                                         $badgeClass = 'badge-volunteer';
-                                                        $badgeLabel = 'Membership Credits Redeemed';
+                                                        $badgeLabel = 'Credit Applied';
+                                                    } elseif (strpos($trxnId, 'session_') === 0) {
+                                                        $badgeClass = 'badge-free';
+                                                        $badgeLabel = 'No Charge (Per-Visit)';
                                                     } elseif (strpos($trxnId, 'offline_volunteer_credit_') === 0) {
                                                         $badgeClass = 'badge-volunteer';
                                                         $badgeLabel = 'Volunteer';
@@ -197,6 +200,9 @@ try {
                                                     } elseif (strpos($trxnId, 'offline_check_') === 0) {
                                                         $badgeClass = 'badge-active';
                                                         $badgeLabel = 'Paid (Check)';
+                                                    } elseif ((float)$pay['total_amount'] === 0.0) {
+                                                        $badgeClass = 'badge-free';
+                                                        $badgeLabel = 'No Charge';
                                                     } elseif (($pay['action_type'] ?? '') === 'auto_renew') {
                                                         $badgeLabel = 'Paid (Auto-Renew)';
                                                     }
